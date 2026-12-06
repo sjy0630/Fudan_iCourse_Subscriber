@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from urllib.parse import urlsplit
 
@@ -33,10 +34,14 @@ def sample(client, url, seconds):
         )
         boxes = ocr_image(result.stdout)
         recognized = sum(len(block.text) for block in boxes)
+        lecture_matches = sum(bool(re.search(r"宪法|公民|国家认同|第.{1,6}条|马克思|道德|法治", block.text)) for block in boxes)
         rank = sorted((len(block.text) for block in boxes), reverse=True)[:5]
-        print(f"[Frame] t={seconds}s JPEG={len(result.stdout)} blocks={len(boxes)} chars={recognized} top_blocks={rank}", flush=True)
+        print(f"[Frame] t={seconds}s JPEG={len(result.stdout)} blocks={len(boxes)} chars={recognized} relevant_blocks={lecture_matches} top_blocks={rank}", flush=True)
     except (subprocess.SubprocessError, OSError) as exc:
-        print(f"[Frame] t={seconds}s error={type(exc).__name__}", flush=True)
+        stderr = getattr(exc, "stderr", b"") or b""
+        codes = re.findall(rb"\b[45]\d{2}\b", stderr)
+        category = next((x for x in [b"moov", b"timed out", b"seek", b"Invalid data", b"Could not find codec", b"End of file"] if x.lower() in stderr.lower()), b"")
+        print(f"[Frame] t={seconds}s error={type(exc).__name__} http_codes={[x.decode() for x in codes[:4]]} category={category.decode()}", flush=True)
 
 
 def run():
@@ -61,13 +66,25 @@ def run():
             url = track.get("preview_url") or ""
             has_resolution = urlsplit(url).path.rsplit("_", 2)[-2:]
             details[key] = {"fields": sorted(track),
+                            "type": track.get("type") if str(track.get("type", "")).isalnum() else None,
+                            "duration": track.get("duration") if str(track.get("duration", "")).replace(".","",1).isdigit() else None,
                             "resolution_suffix": has_resolution if len(has_resolution) == 2
                             and all(fragment.removesuffix(".mp4").isdigit() for fragment in has_resolution) else None}
         print(f"[Source] {day} {sub_id} captures={len(captures)} file_list={shape(p.get('file_list'))} resource={shape(p.get('resource'))} tracks={details}", flush=True)
-        if day in {"2026-11-11", "2026-12-02"} and tracks:
-            url = client.get_video_url("38713", sub_id)
-            if url:
+        if day in {"2026-11-11", "2026-12-02"}:
+            file_set = p.get("file_list") or {}
+            print(f"[File fields] {day}: " + str({key: shape(v) for key,v in file_set.items() if isinstance(v, dict)}), flush=True)
+            for key, track in tracks.items():
+                if not isinstance(track, dict):
+                    continue
+                candidate = track.get("preview_url")
+                if not candidate or not candidate.endswith(".mp4"):
+                    continue
                 for seconds in (800, 2300, 4000, 6400):
+                    fresh = client.get_sub_info("38713", sub_id)
+                    track_now = str((fresh.get("video_list", {}).get(key) or {}).get("now") or fresh.get("now") or "")
+                    url = client.sign_video_url(candidate, now=int(track_now) if track_now.isdigit() else None)
+                    print(f"[Track] day={day} entry={key}", flush=True)
                     sample(client, url, seconds)
 
 
