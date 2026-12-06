@@ -43,7 +43,10 @@ from typing import TYPE_CHECKING, Optional
 
 from src.ai import bucketer
 from src.pipeline.ppt_pipeline import PPTPipeline
-from src.ai.transcriber import IncompleteAudioError, NoAudioStreamError
+from src.ai.transcriber import (
+    LONG_AUDIO_MIN_RECOGNIZED_CHARS, IncompleteAudioError, NoAudioStreamError,
+    SparseTranscriptError,
+)
 from src.runtime import config
 
 if TYPE_CHECKING:
@@ -77,12 +80,14 @@ class LectureRunner:
     # ── Public entry point ──────────────────────────────────────────────
 
     def run(self, course_id: str, course_title: str, lecture: dict,
-            next_info: Optional[tuple[str, str]] = None) -> Optional[str]:
+            next_info: Optional[tuple[str, str]] = None, *,
+            refresh_transcript: bool = False) -> Optional[str]:
         """Process one lecture.  Returns the summary text or None.
 
         ``next_info``: ``(course_id, sub_id)`` of the next lecture, used to
         kick off its prefetch concurrently.  Pass ``None`` for the last
-        lecture in the batch.
+        lecture in the batch. A refresh keeps the previous text until the
+        replacement transcript and summary have both been generated.
         """
         sub_id = str(lecture["sub_id"])
         sub_title = lecture.get("sub_title", sub_id)
@@ -92,7 +97,7 @@ class LectureRunner:
 
         existing = self._db.get_lecture(sub_id)
         # ── Phase A — short-circuit if a summary already exists ─────────
-        if self._has_summary(existing):
+        if not refresh_transcript and self._has_summary(existing):
             self._reporter.lecture_skip_v2_done(
                 sub_title, len(existing["summary"])
             )
@@ -120,7 +125,8 @@ class LectureRunner:
 
         # ── Phase D — ASR transcription ────────────────────────────────
         transcript, transcript_segments = self._get_transcript(
-            existing, course_id, sub_id,
+            None if refresh_transcript else existing, course_id, sub_id,
+            persist=not refresh_transcript,
         )
         if transcript is None:
             # _get_transcript already logged + persisted the skip reason.
@@ -154,6 +160,13 @@ class LectureRunner:
             )
             return None
 
+        if refresh_transcript and existing:
+            previous = (existing.get("transcript") or "").strip()
+            if len(transcript.strip()) <= len(previous):
+                self._reporter.info("    Reprocessed transcript did not improve the existing text.")
+                self._release_audio(sub_id)
+                return None
+
         summary = self._summarize(
             sub_id, course_title, transcript, transcript_segments,
         )
@@ -162,6 +175,8 @@ class LectureRunner:
             return None
 
         # ── Phase G — persist + clear errors ───────────────────────────
+        if refresh_transcript:
+            self._db.update_transcript(sub_id, transcript)
         self._db.mark_processed(sub_id)
         self._db.clear_error(sub_id)
 
@@ -251,7 +266,8 @@ class LectureRunner:
         return True
 
     def _get_transcript(self, existing: dict | None, course_id: str,
-                        sub_id: str) -> tuple[Optional[str], Optional[list]]:
+                        sub_id: str, *, persist: bool = True
+                        ) -> tuple[Optional[str], Optional[list]]:
         """Return (transcript, segments) or (None, None) on skip.
 
         Prefer video ASR by default, with official subtitles as the fallback
@@ -269,7 +285,7 @@ class LectureRunner:
         # The manual option prefers official subtitles; both workflow types
         # use the same fallback below if the video URL is unavailable.
         if config.USE_OFFICIAL_TRANSCRIPT:
-            official = self._try_official_transcript(sub_id)
+            official = self._try_official_transcript(sub_id, persist=persist)
             if official is not None:
                 return official
 
@@ -289,7 +305,7 @@ class LectureRunner:
                 self._reporter.info(
                     "    No video URL, trying official transcript."
                 )
-                official = self._try_official_transcript(sub_id)
+                official = self._try_official_transcript(sub_id, persist=persist)
                 if official is not None:
                     return official
             # AudioDownloader returns None when get_video_url() returned
@@ -309,6 +325,16 @@ class LectureRunner:
             transcript, segments = self._transcriber.transcribe_tail(
                 handle.path, handle.process, handle.stderr_chunks,
             )
+        except SparseTranscriptError as e:
+            self._reporter.info(f"    [SKIP] {e}; checking official transcript.")
+            self._release_audio(sub_id)
+            official = self._try_official_transcript(
+                sub_id, persist=persist, duration_hint_s=int(e.duration_seconds),
+            )
+            if official is not None:
+                return official
+            self._db.update_error(sub_id, "empty_transcript", str(e))
+            return None, None
         except NoAudioStreamError as e:
             self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
             self._db.update_error(sub_id, "transcribe", str(e))
@@ -334,12 +360,13 @@ class LectureRunner:
             self._release_audio(sub_id)
             raise
 
-        if transcript.strip():
+        if persist and transcript.strip():
             self._db.update_transcript(sub_id, transcript)
         return transcript, segments
 
     def _try_official_transcript(
-            self, sub_id: str) -> tuple[str, list[dict]] | None:
+            self, sub_id: str, *, persist: bool = True, duration_hint_s: int = 0,
+    ) -> tuple[str, list[dict]] | None:
         """Fetch and save a usable official transcript for either source path."""
         try:
             segments = self._official_cache.pop(sub_id, None)
@@ -347,7 +374,7 @@ class LectureRunner:
                 segments = self._client.get_transcript_segments(sub_id)
             # Phase B registered PPT rows, so the final screenshot gives a
             # lower bound for detecting a missing subtitle tail.
-            duration_hint = self._db.get_max_ppt_created_sec(sub_id)
+            duration_hint = max(duration_hint_s, self._db.get_max_ppt_created_sec(sub_id))
             if not self._official_transcript_usable(
                     segments, duration_hint_s=duration_hint):
                 self._reporter.info(
@@ -355,11 +382,14 @@ class LectureRunner:
                 )
                 return None
             transcript = " ".join(s["text"] for s in segments)
+            if duration_hint_s and len(transcript.strip()) < LONG_AUDIO_MIN_RECOGNIZED_CHARS:
+                return None
             self._reporter.info(
                 f"    Using official transcript "
                 f"({len(transcript)} chars, {len(segments)} segments)"
             )
-            self._db.update_transcript(sub_id, transcript)
+            if persist:
+                self._db.update_transcript(sub_id, transcript)
             self._release_audio(sub_id)
             return transcript, segments
         except Exception as e:

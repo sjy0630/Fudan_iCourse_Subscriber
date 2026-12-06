@@ -6,12 +6,22 @@ on:
     # 设计这个奇怪的时间是为了避免整点时的github队列峰值，避免排队过久。
     - cron: "36 11 * * *"
   workflow_dispatch:
+    inputs:
+      recovery_course_id:
+        description: "Existing course ID for a targeted OCR backfill"
+        type: string
+      retranscribe_sub_id:
+        description: "Lecture ID to retranscribe during the backfill"
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   check:
+    concurrency:
+      group: icourse-check-data
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -162,6 +172,7 @@ jobs:
           fi
 
       - name: Run
+        id: course-run
         timeout-minutes: 350
         env:
           StuId: ${{ secrets.STUID }}
@@ -179,10 +190,19 @@ jobs:
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
-        run: python -u main.py
+          RECOVERY_COURSE_ID: ${{ inputs.recovery_course_id }}
+          RETRANSCRIBE_SUB_ID: ${{ inputs.retranscribe_sub_id }}
+        run: |
+          if [ -n "$RECOVERY_COURSE_ID$RETRANSCRIBE_SUB_ID" ]; then
+            git rev-parse refs/remotes/origin/data > data/recovery-base.sha
+            python -u -m scripts.recover_course data/icourse.db \
+              "$RECOVERY_COURSE_ID" "$RETRANSCRIBE_SUB_ID" data/recovery-result.json
+          else
+            python -u main.py
+          fi
 
       - name: Deploy database to data branch
-        if: always()
+        if: always() && ((inputs.recovery_course_id == '' && inputs.retranscribe_sub_id == '') || steps.course-run.outcome == 'success')
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
@@ -195,6 +215,8 @@ jobs:
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RECOVERY_COURSE_ID: ${{ inputs.recovery_course_id }}
+          RETRANSCRIBE_SUB_ID: ${{ inputs.retranscribe_sub_id }}
         run: |
           if [ ! -f data/icourse.db ]; then
             echo "No database file, skipping."
@@ -213,7 +235,13 @@ jobs:
 
           # Pull the latest remote shards (a concurrent run may have written
           # new data) and merge our local changes in before re-sharding.
-          git fetch origin data --depth=1 2>/dev/null || echo "No data branch yet."
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data" 2>/dev/null \
+            || echo "No data branch yet."
+          DATA_HEAD=$(git rev-parse --verify refs/remotes/origin/data 2>/dev/null || true)
+          if [ -n "$RECOVERY_COURSE_ID" ] && [ "$DATA_HEAD" != "$(cat data/recovery-base.sha)" ]; then
+            echo "::error::Data branch changed during recovery; rerun against the latest snapshot."
+            exit 1
+          fi
           DEPLOY_DB=data/icourse.db
           if git rev-parse origin/data >/dev/null 2>&1 && \
              git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
@@ -231,6 +259,10 @@ jobs:
             DEPLOY_DB=data/remote.db
           fi
 
+          if [ -n "$RECOVERY_COURSE_ID" ]; then
+            python -u -m scripts.recover_course "$DEPLOY_DB" \
+              "$RECOVERY_COURSE_ID" "$RETRANSCRIBE_SUB_ID" data/recovery-result.json --verify
+          fi
           python scripts/sync_subscription_meta.py "$DEPLOY_DB"
 
           # Re-shard the merged DB and stage to a clean tree for force-push.
@@ -251,4 +283,4 @@ jobs:
           git add data/
           git commit -q -m "chore: update encrypted database (sharded v2)"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
-          git push --force origin data
+          git push --force-with-lease="refs/heads/data:$DATA_HEAD" origin data

@@ -1,0 +1,143 @@
+"""Backfill PPT OCR for one existing course and replace one weak transcript."""
+
+import argparse
+import json
+from pathlib import Path
+import sqlite3
+
+
+def result_counts(conn, course_id, sub_id):
+    lectures = conn.execute(
+        """SELECT l.sub_id, l.date, COUNT(p.page_num),
+                  COUNT(CASE WHEN p.ocr_status = 'done'
+                               AND TRIM(p.text) <> '' THEN 1 END),
+                  COUNT(CASE WHEN p.ocr_status IN ('pending', 'failed') THEN 1 END)
+           FROM lectures l LEFT JOIN ppt_pages p ON l.sub_id = p.sub_id
+           WHERE l.course_id = ?
+           GROUP BY l.sub_id, l.date ORDER BY l.date, l.sub_id""",
+        (course_id,),
+    ).fetchall()
+    target = conn.execute(
+        """SELECT COALESCE(LENGTH(TRIM(transcript)), 0),
+                  COALESCE(LENGTH(TRIM(summary)), 0), processed_at
+           FROM lectures WHERE course_id = ? AND sub_id = ?""",
+        (course_id, sub_id),
+    ).fetchone()
+    if target is None:
+        raise ValueError(f"Lecture {sub_id} is not in course {course_id}")
+    return {"target": list(target), "lectures": [list(row) for row in lectures]}
+
+
+def reset_failed_pages(conn, sub_id):
+    with conn:
+        conn.execute(
+            """UPDATE ppt_pages SET ocr_status = 'pending'
+               WHERE sub_id = ? AND ocr_status = 'failed'""",
+            (sub_id,),
+        )
+
+
+def recover(db_path, course_id, sub_id):
+    from main import _check_session, login_with_retry
+    from src.ai.summarizer import Summarizer
+    from src.ai.transcriber import Transcriber
+    from src.api.icourse import ICourseClient
+    from src.data.database import Database
+    from src.pipeline.lecture_runner import LectureRunner
+    from src.pipeline.ppt_pipeline import PPTPipeline
+    from src.runtime.reporter import Reporter
+    from src.runtime.scheduler import Scheduler
+
+    db = Database(str(db_path))
+    try:
+        before = result_counts(db.conn, course_id, sub_id)
+        target = db.get_lecture(sub_id)
+        reporter = Reporter()
+        client = ICourseClient(login_with_retry())
+        detail = client.get_course_detail(course_id)
+        playback_ids = {
+            str(item["sub_id"])
+            for item in detail["lectures"]
+            if item.get("has_playback")
+        }
+        scheduler = Scheduler(reporter=reporter)
+        try:
+            runner = LectureRunner(
+                client, db, scheduler, Transcriber(), Summarizer(), reporter,
+            )
+            print(f"[Recovery] Retrying transcript for {sub_id}", flush=True)
+            reset_failed_pages(db.conn, sub_id)
+            try:
+                summary = runner.run(
+                    course_id, detail["title"], target, refresh_transcript=True,
+                )
+            except Exception as exc:
+                print(f"[Recovery] Transcript retry failed: {type(exc).__name__}", flush=True)
+                summary = None
+            finally:
+                scheduler.audio_downloader.release(sub_id)
+                scheduler.image_cache.discard(sub_id)
+
+            pipeline = PPTPipeline(db, scheduler, reporter)
+            for lecture_id, date, total, _, unfinished in before["lectures"]:
+                if lecture_id not in playback_ids and not total:
+                    continue
+                if total and not unfinished:
+                    continue
+                if lecture_id == sub_id and db.count_total_ppt_pages(sub_id):
+                    # The transcript runner already processed this lecture's PPT.
+                    continue
+                _check_session(client)
+                print(f"[Recovery] PPT {date} ({lecture_id})", flush=True)
+                reset_failed_pages(db.conn, lecture_id)
+                pipeline.submit(client, course_id, lecture_id).drain()
+        finally:
+            scheduler.shutdown()
+
+        after = result_counts(db.conn, course_id, sub_id)
+        after["transcript_recovered"] = bool(summary and after["target"][0] > before["target"][0])
+        report(after, "Recovered")
+        return after
+    finally:
+        db.conn.close()
+
+
+def report(result, label):
+    print(f"[{label}] Transcript chars={result['target'][0]}, summary chars={result['target'][1]}")
+    for sub_id, date, total, done, unfinished in result["lectures"]:
+        print(f"[{label}] {date} ({sub_id}) PPT: {done} visible, {unfinished} unfinished, {total} total")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("db", type=Path)
+    parser.add_argument("course_id")
+    parser.add_argument("sub_id")
+    parser.add_argument("result", type=Path)
+    parser.add_argument("--verify", action="store_true")
+    args = parser.parse_args()
+    if not args.db.is_file():
+        parser.error("The existing database must be decoded before recovery")
+    if any(not value.isascii() or not value.isdecimal() for value in (args.course_id, args.sub_id)):
+        parser.error("Course ID and lecture ID must be numeric")
+    if args.verify:
+        expected = json.loads(args.result.read_text())
+        with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as conn:
+            actual = result_counts(conn, args.course_id, args.sub_id)
+        if actual["target"] != expected["target"] or actual["lectures"] != expected["lectures"]:
+            # A failed download can leave an existing remote row pending. Its
+            # status can differ, but no published text may be lost.
+            expected_pages = {row[0]: row[3] for row in expected["lectures"]}
+            actual_pages = {row[0]: row[3] for row in actual["lectures"]}
+            if actual["target"] != expected["target"] or actual_pages != expected_pages:
+                raise RuntimeError("Recovered text did not survive database merge")
+        report(actual, "Publish verified")
+        if not expected["transcript_recovered"]:
+            print("::warning::Transcript did not improve; PPT recovery was verified separately")
+    else:
+        result = recover(args.db, args.course_id, args.sub_id)
+        args.result.write_text(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

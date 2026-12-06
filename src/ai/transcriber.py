@@ -36,6 +36,7 @@ WINDOW_SIZE = 512  # VAD window in samples (~32 ms at 16 kHz)
 BYTES_PER_SAMPLE = 4  # float32
 BYTES_PER_SECOND = SAMPLE_RATE * BYTES_PER_SAMPLE
 SILENCE_GAP_THRESHOLD_SEC = 30 * 60  # 30 min of no speech → suspected cutoff
+LONG_AUDIO_MIN_RECOGNIZED_CHARS = 120
 
 
 # ── Shared resource meter state (network delta tracking) ──────────────────
@@ -597,6 +598,14 @@ class Transcriber:
                     segments=segments,
                 )
 
+        if self._last_duration >= SILENCE_GAP_THRESHOLD_SEC:
+            speech_chars = sum(
+                len(text) for segment in segments
+                if (text := segment["text"].strip()) and not text.startswith("[注意：")
+            )
+            if speech_chars < LONG_AUDIO_MIN_RECOGNIZED_CHARS:
+                raise SparseTranscriptError(self._last_duration, speech_chars)
+
     # ── Public mode 1 — disk tail-f (preferred) ─────────────────────────
 
     def transcribe_tail(self, audio_path: str,
@@ -782,6 +791,17 @@ class IncompleteAudioError(RuntimeError):
         self.expected_duration = expected_duration
         self.transcript = transcript
         self.segments = segments or []
+
+
+class SparseTranscriptError(ValueError):
+    """A long recording apparently decoded, but ASR found almost no speech."""
+
+    def __init__(self, duration_seconds: float, speech_chars: int):
+        self.duration_seconds = duration_seconds
+        super().__init__(
+            f"Only {speech_chars} characters of recognized speech in "
+            f"{duration_seconds / 60:.1f} minutes of audio"
+        )
 
 
 class NoAudioStreamError(RuntimeError):
