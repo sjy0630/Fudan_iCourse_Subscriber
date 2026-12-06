@@ -1,6 +1,7 @@
 """Backfill PPT OCR for one existing course and replace one weak transcript."""
 
 import argparse
+from datetime import date
 import json
 from pathlib import Path
 import sqlite3
@@ -37,7 +38,38 @@ def reset_failed_pages(conn, sub_id):
         )
 
 
-def recover(db_path, course_id, sub_id):
+def describe_ppt_source(client, course_id, lecture):
+    """Log API shape without recording URLs, contents or credentials."""
+    sub_id = str(lecture["sub_id"])
+    try:
+        response = client.vpn.get(
+            f"{client.base_url}/pptnote/v1/schedule/search-ppt",
+            params={"course_id": course_id, "sub_id": sub_id, "page": 1, "per_page": 100},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        lists = {key: len(value) for key, value in payload.items() if isinstance(value, list)}
+        if isinstance(payload.get("data"), dict):
+            lists.update({
+                f"data.{key}": len(value)
+                for key, value in payload["data"].items() if isinstance(value, list)
+            })
+        info = client.get_sub_info(course_id, sub_id)
+        content = info.get("content") or {}
+        video_list = info.get("video_list") or {}
+        playback = content.get("playback") or {}
+        print(
+            f"[PPT source] {lecture['date']} ({sub_id}) "
+            f"code={payload.get('code')}, lists={lists}, "
+            f"video_tracks={len(video_list)}, metadata={list(content)}, "
+            f"playback_fields={list(playback) if isinstance(playback, dict) else type(playback).__name__}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[PPT source] {lecture['date']} ({sub_id}): {type(exc).__name__}", flush=True)
+
+
+def recover(db_path, course_id, sub_id, expected_date):
     from main import _check_session, login_with_retry
     from src.ai.summarizer import Summarizer
     from src.ai.transcriber import Transcriber
@@ -52,14 +84,21 @@ def recover(db_path, course_id, sub_id):
     try:
         before = result_counts(db.conn, course_id, sub_id)
         target = db.get_lecture(sub_id)
+        if target["date"] != expected_date:
+            raise ValueError(f"Stored lecture {sub_id} is dated {target['date']}, expected {expected_date}")
+        report(before, "Before recovery")
         reporter = Reporter()
         client = ICourseClient(login_with_retry())
         detail = client.get_course_detail(course_id)
-        playback_ids = {
-            str(item["sub_id"])
+        playable = {
+            str(item["sub_id"]): item
             for item in detail["lectures"]
             if item.get("has_playback")
         }
+        if sub_id not in playable or playable[sub_id]["date"] != expected_date:
+            raise ValueError(f"iCourse does not list lecture {sub_id} as playable on {expected_date}")
+        for lecture in list(playable.values())[-4:]:
+            describe_ppt_source(client, course_id, lecture)
         scheduler = Scheduler(reporter=reporter)
         try:
             runner = LectureRunner(
@@ -80,7 +119,7 @@ def recover(db_path, course_id, sub_id):
 
             pipeline = PPTPipeline(db, scheduler, reporter)
             for lecture_id, date, total, _, unfinished in before["lectures"]:
-                if lecture_id not in playback_ids and not total:
+                if lecture_id not in playable and not total:
                     continue
                 if total and not unfinished:
                     continue
@@ -114,6 +153,7 @@ def main():
     parser.add_argument("course_id")
     parser.add_argument("sub_id")
     parser.add_argument("result", type=Path)
+    parser.add_argument("--expected-date", required=True, type=date.fromisoformat)
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
     if not args.db.is_file():
@@ -135,7 +175,7 @@ def main():
         if not expected["transcript_recovered"]:
             print("::warning::Transcript did not improve; PPT recovery was verified separately")
     else:
-        result = recover(args.db, args.course_id, args.sub_id)
+        result = recover(args.db, args.course_id, args.sub_id, args.expected_date.isoformat())
         args.result.write_text(json.dumps(result))
 
 

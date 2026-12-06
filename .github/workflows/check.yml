@@ -13,6 +13,9 @@ on:
       retranscribe_sub_id:
         description: "Lecture ID to retranscribe during the backfill"
         type: string
+      expected_lecture_date:
+        description: "Date of the lecture to retranscribe (YYYY-MM-DD)"
+        type: string
 
 permissions:
   contents: write
@@ -192,17 +195,19 @@ jobs:
           GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
           RECOVERY_COURSE_ID: ${{ inputs.recovery_course_id }}
           RETRANSCRIBE_SUB_ID: ${{ inputs.retranscribe_sub_id }}
+          EXPECTED_LECTURE_DATE: ${{ inputs.expected_lecture_date }}
         run: |
-          if [ -n "$RECOVERY_COURSE_ID$RETRANSCRIBE_SUB_ID" ]; then
+          if [ -n "$RECOVERY_COURSE_ID$RETRANSCRIBE_SUB_ID$EXPECTED_LECTURE_DATE" ]; then
             git rev-parse refs/remotes/origin/data > data/recovery-base.sha
             python -u -m scripts.recover_course data/icourse.db \
-              "$RECOVERY_COURSE_ID" "$RETRANSCRIBE_SUB_ID" data/recovery-result.json
+              "$RECOVERY_COURSE_ID" "$RETRANSCRIBE_SUB_ID" data/recovery-result.json \
+              --expected-date "$EXPECTED_LECTURE_DATE"
           else
             python -u main.py
           fi
 
       - name: Deploy database to data branch
-        if: always() && ((inputs.recovery_course_id == '' && inputs.retranscribe_sub_id == '') || steps.course-run.outcome == 'success')
+        if: always() && ((inputs.recovery_course_id == '' && inputs.retranscribe_sub_id == '' && inputs.expected_lecture_date == '') || steps.course-run.outcome == 'success')
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
@@ -217,6 +222,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RECOVERY_COURSE_ID: ${{ inputs.recovery_course_id }}
           RETRANSCRIBE_SUB_ID: ${{ inputs.retranscribe_sub_id }}
+          EXPECTED_LECTURE_DATE: ${{ inputs.expected_lecture_date }}
         run: |
           if [ ! -f data/icourse.db ]; then
             echo "No database file, skipping."
@@ -261,7 +267,8 @@ jobs:
 
           if [ -n "$RECOVERY_COURSE_ID" ]; then
             python -u -m scripts.recover_course "$DEPLOY_DB" \
-              "$RECOVERY_COURSE_ID" "$RETRANSCRIBE_SUB_ID" data/recovery-result.json --verify
+              "$RECOVERY_COURSE_ID" "$RETRANSCRIBE_SUB_ID" data/recovery-result.json \
+              --expected-date "$EXPECTED_LECTURE_DATE" --verify
           fi
           python scripts/sync_subscription_meta.py "$DEPLOY_DB"
 
