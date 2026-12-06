@@ -69,7 +69,61 @@ def describe_ppt_source(client, course_id, lecture):
         print(f"[PPT source] {lecture['date']} ({sub_id}): {type(exc).__name__}", flush=True)
 
 
-def recover(db_path, course_id, sub_id, expected_date):
+def recover_recording_ppt(db, client, course_id, playable, lecture_rows):
+    """OCR the screen channel only for lectures without saved screenshots."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from datetime import datetime, timezone
+    from threading import Lock
+
+    from main import _check_session
+    from src.pipeline.recording_ppt import read_recording_slides, screen_stream
+
+    source_lock = Lock()
+
+    def read_one(lecture_id):
+        for attempt in range(2):
+            try:
+                with source_lock:
+                    _check_session(client)
+                    source = screen_stream(client, course_id, lecture_id)
+                if source is None:
+                    return 0, []
+                return read_recording_slides(*source, lecture_id)
+            except Exception as exc:
+                print(
+                    f"[Recording OCR] {lecture_id}: attempt {attempt + 1} failed ({type(exc).__name__})",
+                    flush=True,
+                )
+        return 0, []
+
+    candidates = [
+        (sub_id, date) for sub_id, date, total, _, _ in reversed(lecture_rows)
+        if sub_id in playable and not total
+    ]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {
+            pool.submit(read_one, sub_id): (sub_id, date)
+            for sub_id, date in candidates
+        }
+        for job in as_completed(jobs):
+            sub_id, date = jobs[job]
+            sample_count, pages = job.result()
+            recognized_at = datetime.now(timezone.utc).isoformat()
+            with db.conn:
+                db.conn.executemany(
+                    """INSERT OR IGNORE INTO ppt_pages
+                       (sub_id, page_num, created_sec, text, ocr_status, ocr_at)
+                       VALUES (?, ?, ?, ?, 'done', ?)""",
+                    [(sub_id, -offset - 1, offset, text, recognized_at)
+                     for offset, text in pages],
+                )
+            print(
+                f"[Recording OCR] {date} ({sub_id}): {len(pages)} pages from {sample_count} frames",
+                flush=True,
+            )
+
+
+def recover(db_path, course_id, sub_id, expected_date, recording_ppt_only=False):
     from main import _check_session, login_with_retry
     from src.ai.summarizer import Summarizer
     from src.ai.transcriber import Transcriber
@@ -97,6 +151,14 @@ def recover(db_path, course_id, sub_id, expected_date):
         }
         if sub_id not in playable or playable[sub_id]["date"] != expected_date:
             raise ValueError(f"iCourse does not list lecture {sub_id} as playable on {expected_date}")
+        if recording_ppt_only:
+            recover_recording_ppt(db, client, course_id, playable, before["lectures"])
+            after = result_counts(db.conn, course_id, sub_id)
+            if not any(row[3] for row in after["lectures"]):
+                raise RuntimeError("No readable PPT pages were found in the recordings")
+            after["transcript_recovered"] = None
+            report(after, "Recovered")
+            return after
         for lecture in list(playable.values())[-4:]:
             describe_ppt_source(client, course_id, lecture)
         scheduler = Scheduler(reporter=reporter)
@@ -155,6 +217,7 @@ def main():
     parser.add_argument("result", type=Path)
     parser.add_argument("--expected-date", required=True, type=date.fromisoformat)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--recording-ppt-only", action="store_true")
     args = parser.parse_args()
     if not args.db.is_file():
         parser.error("The existing database must be decoded before recovery")
@@ -172,10 +235,13 @@ def main():
             if actual["target"] != expected["target"] or actual_pages != expected_pages:
                 raise RuntimeError("Recovered text did not survive database merge")
         report(actual, "Publish verified")
-        if not expected["transcript_recovered"]:
+        if expected["transcript_recovered"] is False:
             print("::warning::Transcript did not improve; PPT recovery was verified separately")
     else:
-        result = recover(args.db, args.course_id, args.sub_id, args.expected_date.isoformat())
+        result = recover(
+            args.db, args.course_id, args.sub_id, args.expected_date.isoformat(),
+            recording_ppt_only=args.recording_ppt_only,
+        )
         args.result.write_text(json.dumps(result))
 
 

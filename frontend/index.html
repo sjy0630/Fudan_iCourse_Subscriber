@@ -403,7 +403,7 @@
           <template x-for="page in currentPptPages" :key="page.page_num">
             <div class="border-l-2 border-gray-200 pl-3">
               <div class="text-xs text-gray-400 mb-1"
-                   x-text="'[页 ' + page.page_num + ' @ ' + formatPptTimestamp(page.created_sec) + ']'">
+                   x-text="(page.page_num < 0 ? '[录播截图' : '[页 ' + page.page_num) + ' @ ' + formatPptTimestamp(page.created_sec) + ']'">
               </div>
               <pre class="whitespace-pre-wrap text-gray-700 font-sans"
                    x-text="page.text || ''"></pre>

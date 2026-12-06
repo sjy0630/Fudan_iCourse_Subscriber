@@ -16,6 +16,10 @@ on:
       expected_lecture_date:
         description: "Date of the lecture to retranscribe (YYYY-MM-DD)"
         type: string
+      recording_ppt_only:
+        description: "OCR screen recordings for lectures with no official PPT captures"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -196,18 +200,21 @@ jobs:
           RECOVERY_COURSE_ID: ${{ inputs.recovery_course_id }}
           RETRANSCRIBE_SUB_ID: ${{ inputs.retranscribe_sub_id }}
           EXPECTED_LECTURE_DATE: ${{ inputs.expected_lecture_date }}
+          RECORDING_PPT_ONLY: ${{ inputs.recording_ppt_only }}
         run: |
-          if [ -n "$RECOVERY_COURSE_ID$RETRANSCRIBE_SUB_ID$EXPECTED_LECTURE_DATE" ]; then
+          if [ -n "$RECOVERY_COURSE_ID$RETRANSCRIBE_SUB_ID$EXPECTED_LECTURE_DATE" ] || [ "$RECORDING_PPT_ONLY" = true ]; then
+            flags=()
+            if [ "$RECORDING_PPT_ONLY" = true ]; then flags+=(--recording-ppt-only); fi
             git rev-parse refs/remotes/origin/data > data/recovery-base.sha
             python -u -m scripts.recover_course data/icourse.db \
               "$RECOVERY_COURSE_ID" "$RETRANSCRIBE_SUB_ID" data/recovery-result.json \
-              --expected-date "$EXPECTED_LECTURE_DATE"
+              --expected-date "$EXPECTED_LECTURE_DATE" "${flags[@]}"
           else
             python -u main.py
           fi
 
       - name: Deploy database to data branch
-        if: always() && ((inputs.recovery_course_id == '' && inputs.retranscribe_sub_id == '' && inputs.expected_lecture_date == '') || steps.course-run.outcome == 'success')
+        if: always() && ((inputs.recovery_course_id == '' && inputs.retranscribe_sub_id == '' && inputs.expected_lecture_date == '' && !inputs.recording_ppt_only) || steps.course-run.outcome == 'success')
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
