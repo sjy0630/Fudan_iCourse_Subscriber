@@ -3,7 +3,7 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
-from main import login_with_retry
+from main import _check_session, login_with_retry
 from src.ai.ocr import ocr_image
 from src.api.icourse import ICourseClient
 
@@ -47,16 +47,25 @@ def sample(client, url, seconds):
 def run():
     client = ICourseClient(login_with_retry())
     course = client.get_course_detail("38713")
-    for lecture in course["lectures"]:
+    for lecture in sorted(course["lectures"], key=lambda item: item["date"], reverse=True):
         if not lecture.get("has_playback"):
             continue
         sub_id = str(lecture["sub_id"])
         day = lecture["date"]
-        captures = client.get_ppt_list("38713", sub_id)
+        _check_session(client)
+        try:
+            captures = client.get_ppt_list("38713", sub_id)
+        except Exception as exc:
+            print(f"[Source] {day} captures unavailable: {type(exc).__name__}", flush=True)
+            captures = []
         if day not in {"2026-11-11", "2026-11-18", "2026-11-25", "2026-12-02"}:
             print(f"[Source] {day} {sub_id} captures={len(captures)}", flush=True)
             continue
-        info = client.get_sub_info("38713", sub_id)
+        try:
+            info = client.get_sub_info("38713", sub_id)
+        except Exception as exc:
+            print(f"[Source] {day} metadata unavailable: {type(exc).__name__}", flush=True)
+            continue
         p = info.get("content") or {}
         tracks = info.get("video_list") or {}
         details = {}
@@ -81,9 +90,8 @@ def run():
                 if not candidate or not candidate.endswith(".mp4"):
                     continue
                 for seconds in (800, 2300, 4000, 6400):
-                    fresh = client.get_sub_info("38713", sub_id)
-                    track_now = str((fresh.get("video_list", {}).get(key) or {}).get("now") or fresh.get("now") or "")
-                    url = client.sign_video_url(candidate, now=int(track_now) if track_now.isdigit() else None)
+                    _check_session(client)
+                    url = client.sign_video_url(candidate)
                     print(f"[Track] day={day} entry={key}", flush=True)
                     sample(client, url, seconds)
 
